@@ -13,6 +13,7 @@ Tests:     pytest tests/ -v
 """
 
 import os
+from unittest import result
 
 # Use a non-interactive matplotlib backend so plots save cleanly in CI
 # and on headless environments.
@@ -26,10 +27,12 @@ from sklearn.calibration import CalibrationDisplay
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (PrecisionRecallDisplay, average_precision_score,
-                             classification_report, recall_score)
+                             classification_report, recall_score, precision_score, recall_score, f1_score)
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, plot_tree
+from sklearn.inspection import permutation_importance
+
 
 
 NUMERIC_FEATURES = ["tenure", "monthly_charges", "total_charges",
@@ -413,6 +416,130 @@ def find_tree_vs_linear_disagreement(rf_model, lr_model, X_test_raw,
         "true_label": int(y_test.iloc[max_idx] if hasattr(y_test, "iloc") else y_test[max_idx])
     }
 
+def threshold_sweep_analysis(model, X_test, y_test, output_path="results/threshold_sweep.png"):
+    
+    thresholds = np.arange(0.1, 0.95, 0.05)
+
+    precisions = []
+    recalls = []
+    f1s = []
+
+    y_prob = model.predict_proba(X_test)[:, 1]
+
+    for t in thresholds:
+        y_pred = (y_prob >= t).astype(int)
+
+        precisions.append(precision_score(y_test, y_pred, zero_division=0))
+        recalls.append(recall_score(y_test, y_pred, zero_division=0))
+        f1s.append(f1_score(y_test, y_pred, zero_division=0))
+
+    # plot
+    plt.figure()
+    plt.plot(thresholds, precisions, label="Precision")
+    plt.plot(thresholds, recalls, label="Recall")
+    plt.plot(thresholds, f1s, label="F1 Score")
+
+    plt.xlabel("Threshold")
+    plt.ylabel("Score")
+    plt.title("Threshold Sweep Analysis")
+    plt.legend()
+
+    plt.savefig(output_path)
+    plt.close()
+
+    # best F1 threshold
+    best_f1_idx = np.argmax(f1s)
+    best_f1_threshold = thresholds[best_f1_idx]
+
+    # threshold with recall >= 0.8
+    recall_threshold = None
+    for t, r in zip(thresholds, recalls):
+        if r >= 0.8:
+            recall_threshold = t
+            break
+
+    return {
+        "best_f1_threshold": best_f1_threshold,
+        "best_f1": f1s[best_f1_idx],
+        "recall_80_threshold": recall_threshold
+    }
+
+def compare_permutation_vs_mdi(rf_model, X_test, y_test, feature_names,
+                               output_path="results/permutation_vs_mdi.png"):
+
+    # MDI (from model)
+    mdi_importances = rf_model.feature_importances_
+
+    # Permutation Importance
+    perm = permutation_importance(
+        rf_model,
+        X_test,
+        y_test,
+        n_repeats=10,
+        random_state=42,
+        n_jobs=-1
+    )
+
+    perm_importances = perm.importances_mean
+
+    # Top 10 features based on MDI
+    indices = np.argsort(mdi_importances)[::-1][:10]
+
+    top_features = [feature_names[i] for i in indices]
+    mdi_top = mdi_importances[indices]
+    perm_top = perm_importances[indices]
+
+    # Plot side-by-side
+    x = np.arange(len(top_features))
+
+    plt.figure(figsize=(10, 6))
+    plt.bar(x - 0.2, mdi_top, width=0.4, label="MDI")
+    plt.bar(x + 0.2, perm_top, width=0.4, label="Permutation")
+
+    plt.xticks(x, top_features, rotation=45, ha="right")
+    plt.ylabel("Importance")
+    plt.title("Permutation vs MDI Feature Importance")
+    plt.legend()
+
+    plt.tight_layout()
+    plt.savefig(output_path)
+    plt.close()
+
+    return {
+        "features": top_features,
+        "mdi": mdi_top,
+        "perm": perm_top
+    }
+
+class CustomVotingEnsemble:
+    def __init__(self, models):
+        self.models = models
+
+    def fit(self, X, y):
+        # مش ضروري ندرّبهم هون لأنهم already fitted
+        return self
+
+    def predict_proba(self, X):
+        probs = []
+
+        for model in self.models:
+            p = model.predict_proba(X)
+
+            # تأكد إن class 1 هو العمود الثاني
+            if list(model.classes_) == [0, 1]:
+                probs.append(p)
+            else:
+                # reorder columns لو مختلف
+                idx = list(model.classes_).index(1)
+                probs.append(p[:, [1-idx, idx]])
+
+        # average
+        avg_prob = np.mean(probs, axis=0)
+        return avg_prob
+
+    def predict(self, X):
+        avg_prob = self.predict_proba(X)
+        return (avg_prob[:, 1] >= 0.5).astype(int)
 
 def main():
     """Orchestrate all 7 lab tasks. Run with: python lab_trees.py"""
@@ -488,6 +615,74 @@ def main():
             print(f"  RF P(churn=1)={d['rf_proba']:.3f}  LR P(churn=1)={d['lr_proba']:.3f}")
             print(f"  |diff| = {d['prob_diff']:.3f}   true label = {d['true_label']}")
             print(f"  Feature values: {d['feature_values']}")
+
+    # Tier 1: Threshold sweep
+    results = threshold_sweep_analysis(rf_bal, X_test, y_test)
+    print("\n--- /////////////// Tier 1: Threshold sweep //////////////// ---")
+    print("\n--- Threshold Sweep Analysis ---")
+    print(f"Best F1 threshold: {results['best_f1_threshold']:.2f}")
+    print(f"Best F1 score:     {results['best_f1']:.3f}")
+    print(f"Threshold for recall >= 0.80: {results['recall_80_threshold']}")
+
+    # Tier 2: Permutation Importance
+    print("\n--- /////////////// Tier 2: Permutation Importance //////////////// ---")
+    
+    result = compare_permutation_vs_mdi(
+        rf_bal,
+        X_test,
+        y_test,
+        NUMERIC_FEATURES,
+        output_path="results/permutation_vs_mdi.png"
+    )
+
+    features = result["features"]
+    mdi_vals = result["mdi"]
+    perm_vals = result["perm"]
+
+    print("Top features (MDI vs Permutation):")
+    for f, mdi, perm in zip(features, mdi_vals, perm_vals):
+        print(f"{f:<20} MDI={mdi:.3f}  Perm={perm:.3f}")
+
+
+    # Tier 3: Custom Voting Ensemble
+    print("\n--- /////////////// Tier 3: Custom Ensemble //////////////// ---")
+
+    # train models
+    dt_bal = build_decision_tree(X_train, y_train, max_depth=5)
+    rf_bal = build_random_forest(X_train, y_train, class_weight="balanced")
+
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_test_scaled = scaler.transform(X_test)
+
+    lr = build_logistic_regression(X_train_scaled, y_train)
+
+    class LRWrapper:
+        def __init__(self, model, scaler):
+            self.model = model
+            self.scaler = scaler
+            self.classes_ = model.classes_
+
+        def predict_proba(self, X):
+            X_scaled = self.scaler.transform(X)
+            return self.model.predict_proba(X_scaled)
+
+    # wrap LR
+    lr_wrapped = LRWrapper(lr, scaler)
+
+    # ensemble
+    ensemble = CustomVotingEnsemble([dt_bal, rf_bal, lr_wrapped])
+
+    # predictions
+    y_pred = ensemble.predict(X_test)
+    y_prob = ensemble.predict_proba(X_test)[:, 1]
+
+    print("\nEnsemble Classification Report:")
+    print(classification_report(y_test, y_pred, zero_division=0))
+
+    pr_auc = average_precision_score(y_test, y_prob)
+    print(f"Ensemble PR-AUC: {pr_auc:.3f}")
+
 
 
 if __name__ == "__main__":
